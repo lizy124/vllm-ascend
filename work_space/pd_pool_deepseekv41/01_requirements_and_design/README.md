@@ -77,7 +77,8 @@
 5. **UBoE 依赖 shim**：容器内 `hccn_tool` 必须替换为读 `/etc/hccn.conf` 的只读 shim，否则 HIXL 端点生成失败。
 6. **管理网 ACL**：26↔28 ping 已通；30050 / 7100–7107 / 27010 等端口可用性在部署时实测并记录。
 7. **`ipourma0` NETDEV WATCHDOG** 历史出现但服务不受影响，本轮持续观察，不直接等同故障。
-8. **两腿配置差异必须最小化**：A/B 只允许 kv-transfer-config 中 AscendStore 是否存在这一项差异。
+8. **两腿配置差异必须最小化**：A/B 只允许“池开关 + 本地 prefix cache 开关”这一组受控差异（A 关本地、B 开本地）。
+9. **64K 单请求（512 block）池化当前不可用**：2026-12-08 实测触发 P 侧 `EE1002` / transfer timeout / Gloo reset，4 个 P rank 崩溃；64K 口径需先解决该崩溃。
 
 ## 7. 方案变更记录
 

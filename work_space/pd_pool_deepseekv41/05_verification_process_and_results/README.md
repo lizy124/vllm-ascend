@@ -2,113 +2,126 @@
 
 ## 1. 测试计划（执行前建立）
 
-### 1.1 场景矩阵
+### 1.1 正确性 / 池读探针
 
-| 场景 | 目的 | 与对照的差异 | 工具 | 轮数 | 有效性判据 | 通过标准 |
-|---|---|---|---|---|---|---|
-| S1 开池（pool） | 复验 12-04 池化链路 | 基准：`MooncakeHybridConnector` + `AscendStoreConnector(backend=mooncake)` | health.sh / probe.py / collect_metrics.sh | 3 次运行，1 次有效 | 16/16 健康 + proxy 8P8D + probe 落冷 P rank | AC1–AC5 |
-| S2 关池（nopool） | 量化池化收益 | 仅 `--kv-transfer-config` 去掉 AscendStore | 同上 | 1 次运行 | 同 S1 | AC1、AC6 |
+| 场景 | 目的 | 配置 | 轮数 | 判据 |
+|---|---|---|---|---|
+| S1 开池探针 | 复验冷写、冷 rank 池读、key 生命周期 | pool，本地缓存开 | 3 次（2 次无效） | 16/16 + 冷 rank load_keys/hits > 0 |
+| S2 关池探针 | 对照：冷 rank 全量 prefill | nopool，本地缓存开 | 1 次 | 无池指标、冷 rank 重算 |
 
-两腿一致项：镜像、权重、P/D 角色、DP8/TP1/EP8、端口、`--enable-prefix-caching`、probe/filler 文本。
+### 1.2 性能 A/B（N5 口径）
 
-### 1.2 A/B 分析口径
+| 项 | A 腿 | B 腿 |
+|---|---|---|
+| 池 | 开（MooncakeHybrid + AscendStore） | 关（仅 MooncakeHybrid） |
+| 本地 prefix cache | **关**（`--no-enable-prefix-caching`） | **开** |
+| 负载 | 36,408 token/请求（共享 32,768 + tail 3,640），32 条、并发 16 | 同左 |
+| 采样 | seed 16 → warmup 2×2 → 等池 key ≥256 → settle 1 s → 2 波 × 16 | seed 16 → warmup 2×2 → settle 1 s → 2 波 × 16 |
+| 指标 | input throughput = 32 × 36,408 / 两波总耗时 | 同左 |
+| 门禁 | A ≥ 0.85 × B | — |
+| 控制有效性 | 池读 load_keys/hits 显著 > 0 | 本地 `prefix_cache_hits` Δ > 0 |
 
-池命中以指标为准（master key_count、P 侧 external queries/hits、AscendStore load_keys），端到端时延只作参考。
-冷 rank probe 是可对比项：同一 prompt、同为 P 冷 rank，差异只有“池读 22 keys” vs “全量重算”。
+64K（65,536/59,008/6,528）同口径先试，A 腿导致 P 引擎崩溃，见 1.3。
+
+### 1.3 64K 尝试
+
+- 65,536 token/请求、32 条、并发 16，A 腿（pool）在计时阶段触发 P 侧 `EE1002` / transfer timeout / Gloo reset，4 个 P rank 崩溃 → ENV_BLOCKED。
 
 ## 2. 运行索引
 
-| 运行 | 场景 | 时间 | 机器 | 结果 | 说明 |
-|---|---|---|---|---|---|
-| [20261208_dsv41_pool_01](runs/20261208_dsv41_pool_01/README.md) | S1 开池 | 11:31 | 26/28 | 部分有效 | 真冷启动样本；probe 落热 rank，AC3 无效 |
-| [20261208_dsv41_pool_02](runs/20261208_dsv41_pool_02/README.md) | S1 开池 | 11:36 | 26/28 | 无效 | 异步 filler 太短，probe 仍落热 rank |
-| [20261208_dsv41_pool_03](runs/20261208_dsv41_pool_03/README.md) | S1 开池 | 11:37 | 26/28 | 有效 | 冷 rank P 7101 池读成立（22 keys / 2816 hits） |
-| [20261208_dsv41_nopool_01](runs/20261208_dsv41_nopool_01/README.md) | S2 关池 | 11:51–12:00 | 26/28 | 有效 | 冷 rank 全量重算，无池指标 |
+| 运行 | 场景 | 时间 | 结果 | 说明 |
+|---|---|---|---|---|
+| [20261208_dsv41_pool_01](runs/20261208_dsv41_pool_01/README.md) | S1 探针 | 11:31 | 部分有效 | 冷启动 30.5 s → 3.03 s；probe 落热 rank |
+| [20261208_dsv41_pool_02](runs/20261208_dsv41_pool_02/README.md) | S1 探针 | 11:36 | 无效 | filler 太短，probe 落热 rank |
+| [20261208_dsv41_pool_03](runs/20261208_dsv41_pool_03/README.md) | S1 探针 | 11:37 | 有效 | 冷 rank 读 22 keys / 2816 token |
+| [20261208_dsv41_nopool_01](runs/20261208_dsv41_nopool_01/README.md) | S2 探针 | 11:51 | 有效 | 无池指标，冷 rank 重算 |
+| [20261208_dsv41_pool_perf_64k_failed_01](runs/20261208_dsv41_pool_perf_64k_failed_01/README.md) | 64K A 腿 | 15:0x | **ENV_BLOCKED** | P 引擎崩溃（EE1002） |
+| [20261208_dsv41_pool_perf_32k_01](runs/20261208_dsv41_pool_perf_32k_01/README.md) | 32K A 腿（本地开） | 14:46 | 无效 | 池读 0，wave2 为本地缓存 |
+| [20261208_dsv41_nopool_perf_32k_01](runs/20261208_dsv41_nopool_perf_32k_01/README.md) | 32K B 腿 | 14:56 | 有效 | 332,764 tok/s，控制命中有效 |
+| [20261208_dsv41_pool_nolocal_perf_32k_01](runs/20261208_dsv41_pool_nolocal_perf_32k_01/README.md) | 32K A 腿（本地关） | 15:19 | 有效 | 329,475 tok/s，池读真实发生 |
 
 ## 3. 结果汇总
 
-### 3.1 就绪与冷写
+### 3.1 32K 性能 A/B（主结果）
 
-- 16/16 端点 200，proxy `{"prefill_instances":8,"decode_instances":8}`（run_01/03、S2 均一致）。
-- `master_key_count`：0 → 22（首个 2875 token prompt）→ 39（run_01 结束）→ 69（run_03 结束）。
-- 池写入只发生在 28 侧 segment（`195.121.12.28:*` 有分配），26 侧 segment 分配为 0，符合 D 只消费的设计。
-
-### 3.2 性能
-
-| 指标 | 值 | 来源 |
+| 项 | A（开池，本地关） | B（关池，本地开） |
 |---|---|---|
-| 真冷启动 3k prompt（2875 tokens） | **30.537 s** | run_01 |
-| 同 prompt 第二次 | **3.030 s**（≈10×） | run_01 |
-| 冷 rank probe（池读 22 keys） | **26.987 s** | run_03 |
-| 冷 rank probe（关池全量重算） | **24.406 s** | S2 |
-| filler 6035 tokens（S1，含 2176 本地命中） | 2.235 s | run_03 |
-| filler 6035 tokens（S2，新实例无缓存） | 25.678 s | S2 |
+| wave1 | 1.828 s | 1.730 s |
+| wave2 | 1.708 s | 1.771 s |
+| 总计 | 3.536 s | 3.501 s |
+| **throughput** | **329,475.409 tok/s** | **332,764.224 tok/s** |
+| 比值 | **0.990** | 1.0 |
+| 门禁（0.85） | ✅ PASS | — |
 
-### 3.3 池命中证据（核心）
+### 3.2 A 腿池命中证据
 
-| 指标 | S1（run_03） | S2（关池） |
-|---|---|---|
-| probe 落点 | P 7101（冷） | P 7101（冷） |
-| P `ascend_store_load_get_keys_total` | **+22** | 无（connector 不存在） |
-| P `external_prefix_cache_queries_total` | +2874 | +2874 |
-| P `external_prefix_cache_hits_total` | **+2816** | **0** |
-| 2816 的来源 | 22 × 128 完整 block，尾部 59 token 未覆盖 | — |
-| `master_key_count` | 69（运行中） | 0 |
+| P 端口 | `ascend_store_load_get_keys_total` | `external_prefix_cache_hits_total` | load_get 调用/累计耗时 |
+|---|---|---|---|
+| 7100 | +1860 | +238,080 | 7 / 0.035 s |
+| 7101 | +1872 | +239,616 | 7 / 2.128 s |
+| 7102 | +1304 | +166,912 | 5 / 2.045 s |
+| 7103 | +1304 | +166,912 | 5 / 40.556 s |
+| 7104 | +1304 | +166,912 | 5 / 2.073 s |
+| 7105 | +1304 | +166,912 | 5 / 2.092 s |
+| 7106 | +1304 | +166,912 | 5 / 40.329 s |
+| 7107 | +1304 | +166,912 | 5 / 40.551 s |
 
-2816 = 22×128 与 12-04 的 2944 = 23×128 同构，证明冷 P rank 从池读取了完整的 KV block。
+- 冷池首次读取个别批次约 40 s，发生在 seed/warmup；计时波次读取约 2 s，两波 1.7–1.8 s。
+- `master_key_count` 704，`batch_put_end 1840 items`，失败 0。
 
-### 3.4 key 生命周期
+### 3.3 B 腿控制有效性
 
-| 时间 | master_key_count | evicted |
-|---|---|---|
-| 11:39:11 | 69 | 0 |
-| 11:45:53 | 69 | 0 |
-| 11:50:02（距最后写入约 12.5 min） | 69 | 0 |
-| 11:51 停止 P 后 | **0** | 0 |
+P 侧本地 `prefix_cache_hits_total`：7100 +243,712、7101 +240,128、7102–7107 各 +167,424；无 `ascend_store_*` 读数。
 
-key 存活 ≥10 min（未触发 TTL `900000`），P 实例退出后归零，与“池 key 绑定生产者实例”一致。
+### 3.4 正确性 / 生命周期（前期探针）
+
+- 真冷启动 3k prompt：30.537 s → 同 prompt 第二次 3.030 s。
+- 冷 rank P7101 池读：`load_keys +22`、`external hits +2816`（22×128）。
+- `master_key_count` 69 稳定 ≥10 min，evicted=0；停 P 后归零。
+
+### 3.5 64K 失败
+
+- P 日志：`EE1002 Stream synchronization timeout`、`Transfer timeout`、Gloo reset、`EngineDeadError`。
+- 28 上只剩 4 个 `vllm serve`，HBM 88–91 GB；master `failed_items 8`、`partial_successes 3`。
+- 64K A 腿无有效吞吐数据。
 
 ## 4. 验收标准对照
 
 | ID | 结论 | 证据 |
 |---|---|---|
-| AC1 | ✅ | run_01/03、S2 均 16/16 + proxy 8P8D |
-| AC2 | ✅ | key_count 0→22→39→69；28 侧 segment 有分配 |
-| AC3 | ✅（run_03） | P7101 load_keys 22、hits 2816；run_01/02 无效已记录 |
-| AC4 | ✅（run_01） | 30.537 s → 3.030 s |
-| AC5 | ✅ | 69 稳定 ≥10 min；停 P 后 0 |
-| AC6 | ✅ 附限制 | 池读成立；开池 26.987 s vs 关池 24.406 s，端到端无收益 |
-| AC7 | ✅ | 全程经 proxy；D 侧 load=0/PD 直传、禁止直连单 rank 已写入 01/04 |
-| AC8 | ✅ | 每轮有身份/命令/raw/判定/复算方法 |
+| AC1 | ✅ | 各轮 16/16 + proxy 8P8D |
+| AC2 | ✅ | key_count 0→22→69→1136→704；写入失败 0（32K） |
+| AC3 | ✅ | 冷 rank 探针 22 keys/2816 hits；32K A 腿 load_keys 1304–1872 |
+| AC4 | ✅ | 30.537 s → 3.030 s |
+| AC5 | ✅ | 69 keys 稳定 ≥10 min；停 P 后 0 |
+| AC6 | ✅ **PASS** | 32K A/B = 0.990 ≥ 0.85；A 池读真实发生 |
+| AC7 | ✅ | 全程经 proxy 发推理请求；D 侧 PD 直传与禁止直连单 rank 已记录 |
+| AC8 | ✅ | 每轮身份/命令/raw/判定/复算方法齐全 |
 
 ## 5. 结论
 
-1. **26/28 双机 1P1D + mooncake 池化链路可用**：16/16 就绪、池写入、冷 rank 池读、key 生命周期与实例绑定行为均复现。
-2. **池读功能成立但端到端无收益**：冷 rank probe 开池 26.987 s，关池 24.406 s（开池慢约 2.6 s）。
-   说明池读省下的 P 侧 prefill 没有转化为端到端收益，D 侧接收/调度或池读本身的开销抵消了收益；与 12-04 的 25.81 s 现象一致。
-3. **A/B 限制**：两轮为不同服务实例，S1 filler 命中 2176 本地缓存、S2 为 0，因此 filler 时延不可对比；冷 rank probe 是可控对比项。
-4. **机器结论**：26/28 管理网互通、UBoE 地址同段、shim 可用，不需要 rootinfo 映射。
+1. **32K/N5 口径下池化性能可用**：A（池读）329,475 tok/s vs B（本地命中）332,764 tok/s，比值 0.990，通过 0.85 门禁；A 侧 `load_keys` 与 `external hits` 证明池读真实发生。
+2. **64K 口径不可用**：同一负载放大到 64K（512 block/请求）会触发 P 侧 transfer/stream 同步超时并导致引擎崩溃，属新的阻塞项，需要单独定位（layerwise 或 transfer 超时参数）。
+3. **本地 prefix cache 开启时测不到池读**：A 腿 wave2 的加速来自本地缓存，池读为 0；要测池读必须按 N5 口径关闭本地缓存（或用 dev mode 在计时前清缓存）。
+4. 探针阶段结论仍成立：池写入、冷 rank 池读、key 生命周期与实例绑定行为均可复现。
 
 ## 6. 偏差与意外
 
 | 事项 | 处理 |
 |---|---|
-| 20:23 首次 stop 用 `pkill -f vllm` 自匹配，误杀 proxy、未停 D/P | 改用方括号模式 `[v]llm`，脚本固化为 `agent/stop_services.sh` |
-| run_01 探针同步等待 filler，probe 落热 rank | 改为异步 filler；run_01 记为部分有效 |
-| run_02 filler 仅 2235 tokens，0.8 s 时 P 已空闲 | 加长到 6035 tokens；run_02 记为无效 |
-| 26 遗留模板含 `--no-enable-prefix-caching` 与 `VLLM_SERVER_DEV_MODE=1` | 本轮按 12-04 口径使用 `--enable-prefix-caching`，未启用 dev mode |
-| 12-04 的 P 在 27，本轮改为 28 | 已记录为方案变更，配置除 IP 外保持一致 |
+| 64K A 腿 P 崩溃 | 记录 ENV_BLOCKED；转 32K 标准口径 |
+| P 重启出现前端握手 5 分钟超时 | 清理残留进程后重启成功 |
+| 本地缓存开启时 A 腿池读为 0 | 新增 nolocal 模板，A 关本地、B 开本地 |
+| 早期用单条 3k 探针替代 perf | 已补 32K/32×16 标准采样，探针结果仅作正确性证据 |
 
-## 7. 现场状态（2026-12-08 12:02）
+## 7. 现场状态（2026-12-08 15:2x）
 
-- 26/28 上 proxy、P、D、master 已全部停止；HBM 回落到约 4.8 GB/卡（基线）。
-- 容器 `pd26-norootinfo` / `pd28-norootinfo` 保留，`/home/dsv41-pd/pd_26_28` 保留（含 pool/nopool 模板与 runs）。
-- 宿主 rootinfo / hixlep / route.conf 未修改。
-- 恢复方式：按 04 第 3 节选择模板后重新启动；当前生效模板为 nopool，恢复开池需先拷贝 pool 模板。
+- 26/28 当前为 A 腿配置（开池 + 关本地缓存）：master、D、P、proxy 在线，16/16。
+- 如需停现场：`stop_services.sh <container> all`；当前生效模板为 `run_dp_template.{p,d}.pool.nolocal.sh`。
 
 ## 8. 未覆盖项
 
+- 64K 池化（被 P 崩溃阻塞）。
 - memcache 后端、layerwise、SSD tier、MTP/offload。
-- CI harness / nightly 接入（PR #24804 N5 等）。
-- 直连单 DP rank 的破坏性复现（沿用 12-04 结论）。
-- 多轮稳定性与并发压测；本轮每场景仅 1 次有效运行。
+- CI harness / nightly 接入（PR #24804 N5）。
+- 多轮稳定性与更长并发压测。

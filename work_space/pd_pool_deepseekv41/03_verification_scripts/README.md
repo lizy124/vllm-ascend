@@ -14,9 +14,14 @@
 | [launch/run_dp_template.d.pool.sh](launch/run_dp_template.d.pool.sh) | D 模板：PD 直传 + mooncake 池 | 26 容器内 | 同上 | 同上 | 已实际运行 |
 | [launch/run_dp_template.p.nopool.sh](launch/run_dp_template.p.nopool.sh) | P 基线模板：仅 PD 直传（关池） | 28 容器内 | 同上 | 同上 | 已实际运行 |
 | [launch/run_dp_template.d.nopool.sh](launch/run_dp_template.d.nopool.sh) | D 基线模板：仅 PD 直传（关池） | 26 容器内 | 同上 | 同上 | 已实际运行 |
+| [launch/run_dp_template.p.pool.nolocal.sh](launch/run_dp_template.p.pool.nolocal.sh) | P：开池 + 关本地 prefix cache（A 腿） | 28 容器内 | 同上 | 同上 | 已实际运行 |
+| [launch/run_dp_template.d.pool.nolocal.sh](launch/run_dp_template.d.pool.nolocal.sh) | D：开池 + 关本地 prefix cache（A 腿） | 26 容器内 | 同上 | 同上 | 已实际运行 |
+| [launch/run_dp_template.p.nopool.nolocal.sh](launch/run_dp_template.p.nopool.nolocal.sh) | P：关池 + 关本地缓存（备用） | 28 容器内 | 同上 | 同上 | 已编写（未运行） |
+| [launch/run_dp_template.d.nopool.nolocal.sh](launch/run_dp_template.d.nopool.nolocal.sh) | D：关池 + 关本地缓存（备用） | 26 容器内 | 同上 | 同上 | 已编写（未运行） |
 | [launch/start_proxy.sh](launch/start_proxy.sh) | PD 负载均衡 proxy（8200，8 P@28 + 8 D@26） | 26 容器内 | — | `proxy.log` | 已实际运行 |
 | [tests/health.sh](tests/health.sh) | 16 端点 + proxy + master 健康检查 | 26 宿主 | — | 标准输出 | 已实际运行 |
 | [tests/probe.py](tests/probe.py) | 冷 rank 池命中探针（含指标前后快照） | 26 宿主（python3 stdlib） | proxy 地址、prompt 长度 | JSON | 已实际运行（v2） |
+| [tests/perf_64k_32x16.py](tests/perf_64k_32x16.py) | 64K/32K 单前缀性能 A/B 客户端（32 条 / 并发 16，可等池 key 提交） | 26 容器内 | proxy 地址、tokenizer、prompt 长度 | JSON | 已实际运行 |
 | [tests/collect_metrics.sh](tests/collect_metrics.sh) | 抓取 P/D/master 指标快照 | 26 宿主 | 输出路径 | 文本 | 已实际运行 |
 | [agent/deploy_container.sh](agent/deploy_container.sh) | 创建 no-rootinfo 容器 | 26、28 宿主 | 容器名 | 容器 | 已实际运行 |
 | [agent/stop_services.sh](agent/stop_services.sh) | 停止服务（方括号模式避免 pkill 自匹配） | 26、28 宿主 | 容器名、角色 | — | 已实际运行 |
