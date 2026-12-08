@@ -164,7 +164,7 @@ bash stop_services.sh pd28-norootinfo p
 - 停止 P 会使 `master_key_count` 归零（池 key 绑定生产者实例）。
 - 本轮不修改宿主 rootinfo / hixlep / route.conf，无需恢复这些文件。
 - 如需彻底清理：`docker rm -f pd26-norootinfo pd28-norootinfo`（仅在确认无其他用途时执行），并删除 `/home/dsv41-pd/pd_26_28`。
-- 当前（2026-12-08 12:02）现场已全部停止，容器与 `/home/dsv41-pd/pd_26_28` 保留；生效模板为 **nopool**，恢复开池需先按 3.1 拷贝 pool 模板。
+- 当前（2026-12-08 15:45）现场已全部停止，HBM 回落约 5.0–5.2 GB/卡；容器与 `/home/dsv41-pd/pd_26_28` 保留；生效模板为 **pool.nolocal**（开池 + 关本地缓存）。恢复开池需按 3.1 选择模板后再启动。
 
 ## 7. 复现限制
 

@@ -114,10 +114,11 @@ P 侧本地 `prefix_cache_hits_total`：7100 +243,712、7101 +240,128、7102–7
 | 本地缓存开启时 A 腿池读为 0 | 新增 nolocal 模板，A 关本地、B 开本地 |
 | 早期用单条 3k 探针替代 perf | 已补 32K/32×16 标准采样，探针结果仅作正确性证据 |
 
-## 7. 现场状态（2026-12-08 15:2x）
+## 7. 现场状态（2026-12-08 15:45）
 
-- 26/28 当前为 A 腿配置（开池 + 关本地缓存）：master、D、P、proxy 在线，16/16。
-- 如需停现场：`stop_services.sh <container> all`；当前生效模板为 `run_dp_template.{p,d}.pool.nolocal.sh`。
+- 26/28 上的 proxy、P、D、master 已全部停止；HBM 回落到约 5.0–5.2 GB/卡，7100/8200/12321/30050/30052 无监听。
+- 容器 `pd26-norootinfo` / `pd28-norootinfo` 与 `/home/dsv41-pd/pd_26_28` 保留；当前生效模板为 `run_dp_template.{p,d}.pool.nolocal.sh`（开池 + 关本地缓存）。
+- 恢复方式：按 04 第 3 节选择模板后重新启动；如需 B 腿口径，改用 `run_dp_template.{p,d}.nopool.sh`。
 
 ## 8. 未覆盖项
 
