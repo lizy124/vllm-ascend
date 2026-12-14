@@ -88,7 +88,7 @@ ls -lh /workspace/user_id/weight/Qwen3-0.6B
 
 ## 4. 脚本部署与服务启动
 
-本地脚本 `D:\lzy\project\kv_pool\dongguan\run_qwen3_0_6b.sh`，容器内目标路径 `/workspace/user_id/scripts/run_qwen3_0_6b.sh`。本地与容器不互通，采用 heredoc 写入：
+脚本路径 `/workspace/user_id/scripts/run_qwen3_0_6b.sh`，采用 heredoc 写入：
 
 ```bash
 mkdir -p /workspace/user_id/scripts
@@ -161,7 +161,7 @@ curl -s http://127.0.0.1:8000/v1/chat/completions \
 
 ## 5. 请求脚本
 
-本地 `D:\lzy\project\kv_pool\dongguan\request_qwen3_0_6b.sh`，容器内 `/workspace/user_id/scripts/request_qwen3_0_6b.sh`，写入方式与第 4 节一致：
+脚本路径 `/workspace/user_id/scripts/request_qwen3_0_6b.sh`，写入方式与第 4 节一致：
 
 ```bash
 cat > /workspace/user_id/scripts/request_qwen3_0_6b.sh <<'EOF'
@@ -196,7 +196,7 @@ chmod +x /workspace/user_id/scripts/request_qwen3_0_6b.sh
 
 ## 6. AISBench 安装
 
-本地 `D:\lzy\project\kv_pool\dongguan\install_ais_bench.sh`，容器内 `/workspace/user_id/scripts/install_ais_bench.sh`：
+脚本路径 `/workspace/user_id/scripts/install_ais_bench.sh`：
 
 ```bash
 mkdir -p /workspace/user_id/scripts
