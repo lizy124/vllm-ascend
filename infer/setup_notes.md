@@ -398,18 +398,4 @@ ais_bench --models vllm_api_stream_chat \
   --mode perf --num-prompts 64 --debug
 ```
 
-### 9.4 实测结果
-
-条件：Qwen3-0.6B、单卡、`--max-num-seqs 64`、`--max-model-len 8192`、并发 16、64 条请求、输入约 2056 token、输出 1024 token。
-
-| 指标 | 数值 |
-| --- | --- |
-| E2EL（平均 / P99） | 7515.5 ms / 7703.2 ms |
-| TTFT（平均 / P99） | 89.0 ms / 262.4 ms |
-| TPOT（平均） | 7.26 ms |
-| Output Token Throughput | 2177.2 token/s |
-| Total Token Throughput | 6547.9 token/s |
-| Request Throughput | 2.13 req/s |
-| 失败请求 | 0 |
-
 结果文件在 `$WORKING_DIR/outputs/default/<timestamp>/performances/vllm-api-stream-chat/`，含 `*_plot.html`、`*_rps_distribution_plot_with_actual_rps.html` 与 h5 明细。
