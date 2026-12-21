@@ -556,6 +556,27 @@ class TestFindReachableHitTokens(unittest.TestCase):
         derive.assert_called_once()
         self.assertFalse(derive.call_args.kwargs["apply_eagle"])
 
+    def test_batched_group_query_preserves_hit_derivation(self):
+        coord = AscendStoreCoordinator(
+            [KVCacheGroupSpec(["layer.0"], _full_spec(128))],
+            scheduler_block_size=256,
+            hash_block_size=128,
+            group_block_sizes=[128],
+            group_cache_families=["c4"],
+            enable_partial_hash_hits=True,
+        )
+        calls = []
+
+        def query_groups_hits(queries):
+            calls.append(queries)
+            return [list(queries[0][1])]
+
+        hit = coord.find_reachable_hit_tokens(_hashes(3), 384, query_groups_hits=query_groups_hits)
+
+        self.assertEqual(hit, 384)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(list(calls[0][0][1]), _hashes(3))
+
     def test_no_hits_returns_zero_without_deriving(self):
         with patch(
             "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator._get_manager_class",

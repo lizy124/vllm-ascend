@@ -249,13 +249,13 @@ def test_prefix_lookup_rechecks_after_save_and_eviction(mode):
     assert scheduler._lookup_layerwise_contiguous(request, 16, 0) == 16
     readable_keys.remove(draft_keys[-1] if draft_keys else "target")
     assert scheduler._lookup_layerwise_contiguous(request, 16, 0) == 0
-    assert scheduler.store_scheduler.batch_is_readable.call_count == 6
+    assert scheduler.store_scheduler.batch_is_readable.call_count == 3
     scheduler.dspark_prefix_keys = None
     scheduler.layerwise_offload = False
     # Without dspark/reuse key expansion the plain target key alone decides
     # the hit, and the store is re-probed on every lookup.
     assert scheduler._lookup_layerwise_contiguous(request, 16, 0) == (16 if mode == "dspark" else 0)
-    assert scheduler.store_scheduler.batch_is_readable.call_count == 8
+    assert scheduler.store_scheduler.batch_is_readable.call_count == 5
 
 
 @pytest.mark.parametrize("draft_first", [False, True])
@@ -2702,8 +2702,28 @@ class TestKVPoolSchedulerLayerwiseReachableLookup(unittest.TestCase):
             )
         return scheduler
 
+    def test_fail_fast_config_requires_a_boolean(self):
+        config = make_config(
+            extra_config={"backend": "memcache", "layerwise_lookup_fail_fast": "false"}
+        )
+        with self.assertRaisesRegex(ValueError, "layerwise_lookup_fail_fast"):
+            LayerwiseKVPoolScheduler(config, True, None)
+
+    def test_lookup_records_and_drains_scheduler_stats(self):
+        scheduler = self._make_scheduler()
+        request = SimpleNamespace(prompt_token_ids=list(range(64)))
+        with patch.object(scheduler, "_get_layerwise_hit_tokens", return_value=32):
+            result = scheduler._lookup_external_hit_tokens(request, 0)
+        self.assertEqual(result, StoreLookupResult(32))
+        stats = scheduler.get_stats()
+        self.assertEqual(stats.data["layerwise_lookup_requests_hit"], 1)
+        self.assertEqual(stats.data["layerwise_lookup_requests_miss"], 0)
+        self.assertEqual(len(stats.data["layerwise_lookup_total_duration_seconds"]), 1)
+        self.assertTrue(scheduler.get_stats().is_empty())
+
     def test_scheduler_read_lease_is_disabled_by_default(self):
         scheduler = self._make_scheduler()
+        scheduler._hit_key_cache[(0, b"hash")] = ("key",)
         meta = AscendConnectorMetadata(set())
         with (
             patch.object(BaseKVPoolScheduler, "build_connector_meta", return_value=meta),
@@ -2711,6 +2731,15 @@ class TestKVPoolSchedulerLayerwiseReachableLookup(unittest.TestCase):
         ):
             scheduler.build_connector_meta(MagicMock())
         prepare_lease.assert_not_called()
+        self.assertFalse(scheduler._hit_key_cache)
+
+    def test_build_connector_meta_clears_hit_key_cache_on_error(self):
+        scheduler = self._make_scheduler()
+        scheduler._hit_key_cache[(0, b"hash")] = ("key",)
+        with patch.object(BaseKVPoolScheduler, "build_connector_meta", side_effect=RuntimeError("failed")):
+            with self.assertRaisesRegex(RuntimeError, "failed"):
+                scheduler.build_connector_meta(MagicMock())
+        self.assertFalse(scheduler._hit_key_cache)
 
     def test_scheduler_read_lease_propagates_key_build_errors(self):
         scheduler = self._make_scheduler(enable_scheduler_lease=True)
@@ -2961,8 +2990,9 @@ class TestKVPoolSchedulerLayerwiseReachableLookup(unittest.TestCase):
 
         self.assertEqual(hit, 64)
         queried_keys = scheduler.store_scheduler.batch_is_readable.call_args_list
-        # Only the 4 FA keys + 2 sparsely-stored SWA keys are queried.
+        # Only the 4 FA keys + 2 sparsely-stored SWA keys are queried, in one batch.
         self.assertEqual(sum(len(call.args[0]) for call in queried_keys), 6)
+        self.assertEqual(scheduler.store_scheduler.batch_is_readable.call_count, 1)
 
     def test_hit_stops_where_stored_tail_is_missing(self):
         scheduler = self._make_scheduler()
@@ -3023,7 +3053,7 @@ class TestKVPoolSchedulerLayerwiseReachableLookup(unittest.TestCase):
         self._stub_pool(scheduler, 4, {})
 
         self.assertEqual(scheduler._get_layerwise_hit_tokens(self._request(4), 64, 64), 0)
-        self.assertEqual(scheduler.store_scheduler.batch_is_readable.call_count, 2)
+        self.assertEqual(scheduler.store_scheduler.batch_is_readable.call_count, 1)
 
     def test_partial_group_block_is_still_queried(self):
         scheduler = self._make_scheduler()
@@ -3064,6 +3094,70 @@ class TestKVPoolSchedulerLayerwiseReachableLookup(unittest.TestCase):
         hit = scheduler._get_layerwise_hit_tokens(self._request(2), 32, 0)
 
         self.assertEqual(hit, 0)
+
+    def test_contiguous_groups_share_one_backend_batch(self):
+        scheduler = self._make_scheduler()
+        scheduler.cache_coordinator = None
+        scheduler.grouped_block_size = [16, 16]
+        self._stub_pool(scheduler, 2, {0: [0, 1], 1: [0]})
+
+        self.assertEqual(scheduler._get_layerwise_hit_tokens(self._request(2), 32, 0), 16)
+        scheduler.store_scheduler.batch_is_readable.assert_called_once()
+        self.assertEqual(len(scheduler.store_scheduler.batch_is_readable.call_args.args[0]), 4)
+
+    def test_contiguous_fail_fast_stops_on_cold_miss(self):
+        scheduler = self._make_scheduler()
+        scheduler.cache_coordinator = None
+        scheduler.grouped_block_size = [16, 16]
+        scheduler.layerwise_lookup_fail_fast = True
+        self._stub_pool(scheduler, 2, {})
+
+        self.assertEqual(scheduler._get_layerwise_hit_tokens(self._request(2), 32, 0), 0)
+        scheduler.store_scheduler.batch_is_readable.assert_called_once()
+        self.assertEqual(len(scheduler.store_scheduler.batch_is_readable.call_args.args[0]), 1)
+
+    def test_contiguous_fail_fast_full_hit_queries_remainder(self):
+        scheduler = self._make_scheduler()
+        scheduler.cache_coordinator = None
+        scheduler.grouped_block_size = [16]
+        scheduler.layerwise_lookup_fail_fast = True
+        self._stub_pool(scheduler, 2, {0: [0, 1]})
+
+        self.assertEqual(scheduler._get_layerwise_hit_tokens(self._request(2), 32, 0), 32)
+        calls = scheduler.store_scheduler.batch_is_readable.call_args_list
+        self.assertEqual([len(call.args[0]) for call in calls], [1, 1])
+
+    def test_contiguous_fail_fast_preserves_local_prefix(self):
+        scheduler = self._make_scheduler()
+        scheduler.cache_coordinator = None
+        scheduler.grouped_block_size = [16, 16]
+        scheduler.layerwise_lookup_fail_fast = True
+        self._stub_pool(scheduler, 2, {})
+
+        self.assertEqual(scheduler._get_layerwise_hit_tokens(self._request(2), 32, 16), 16)
+        self.assertEqual(scheduler.store_scheduler.batch_is_readable.call_count, 2)
+
+    def test_coordinator_ignores_contiguous_fail_fast(self):
+        scheduler = self._make_scheduler()
+        scheduler.layerwise_lookup_fail_fast = True
+        self._stub_pool(scheduler, 4, {0: [0, 1, 2, 3], 1: [1, 3]})
+
+        self.assertEqual(scheduler._get_layerwise_hit_tokens(self._request(4), 64, 0), 64)
+        scheduler.store_scheduler.batch_is_readable.assert_called_once()
+
+    def test_hit_key_cache_is_step_scoped_and_mutation_safe(self):
+        scheduler = self._make_scheduler()
+        original = scheduler._make_layerwise_hit_check_keys
+        block_hash = b"h0"
+        with patch.object(scheduler, "_make_layerwise_hit_check_keys", wraps=original) as make_keys:
+            first = scheduler._get_layerwise_hit_check_keys(0, block_hash)
+            first.append("caller-mutation")
+            second = scheduler._get_layerwise_hit_check_keys(0, block_hash)
+            self.assertNotIn("caller-mutation", second)
+            make_keys.assert_called_once()
+            scheduler._hit_key_cache.clear()
+            scheduler._get_layerwise_hit_check_keys(0, block_hash)
+            self.assertEqual(make_keys.call_count, 2)
 
     def test_without_coordinator_falls_back_to_contiguous(self):
         scheduler = self._make_scheduler()
@@ -3707,7 +3801,7 @@ def test_hybrid_lookup_loads_only_reachable_prefixes(
         else:
             assert load.kvpool_store_skip_tokens == 0
     elif mode == "mooncake_layerwise":
-        assert scheduler.store_scheduler.batch_is_readable.call_count == 2
+        assert scheduler.store_scheduler.batch_is_readable.call_count == 1
     if mode == "bulk" and prompt_tokens == 64 and local_tokens == 0:
         blocks = MagicMock()
         blocks.get_block_ids.return_value = ([1, 2, 3, 4], [5, 6, 7, 8])

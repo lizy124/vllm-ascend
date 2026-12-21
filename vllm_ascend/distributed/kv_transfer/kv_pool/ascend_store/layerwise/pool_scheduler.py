@@ -1,5 +1,6 @@
 import time
 from collections.abc import Sequence
+from dataclasses import dataclass
 from itertools import count
 from typing import Any
 from uuid import uuid4
@@ -36,12 +37,30 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     SchedulerGvaReadLease,
     StoreLookupResult,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metrics import AscendStoreKVConnectorStats
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
     block_hash_to_str,
     get_block_hashes,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import BaseKVPoolScheduler
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.request_state import RequestTracker
+
+
+@dataclass
+class _LookupMeasurement:
+    key_build_seconds: float = 0.0
+    backend_seconds: float = 0.0
+    backend_calls: int = 0
+    physical_keys: int = 0
+
+
+@dataclass
+class _GroupLookupPlan:
+    group_id: int
+    block_hashes: Sequence[BlockHash | str]
+    keys_by_block: list[list[str]]
+    query_start_block: int = 0
+    block_size: int = 0
 
 
 class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
@@ -52,6 +71,12 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         kv_cache_config: KVCacheConfig | None = None,
     ) -> None:
         extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
+        self.layerwise_lookup_fail_fast = extra_config.get("layerwise_lookup_fail_fast", False)
+        if type(self.layerwise_lookup_fail_fast) is not bool:
+            raise ValueError("layerwise_lookup_fail_fast must be a boolean")
+        self._hit_key_cache: dict[tuple[int, BlockHash | str], tuple[str, ...]] = {}
+        self._lookup_measurement: _LookupMeasurement | None = None
+        self._kv_stats = AscendStoreKVConnectorStats()
         backend_name, self.layerwise_backend = resolve_backend(extra_config)
         self.layerwise_data_plane = (
             self.layerwise_backend.layerwise_data_plane if self.layerwise_backend is not None else None
@@ -111,6 +136,29 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         ):
             raise ValueError("AscendStore private KV state requires Mooncake block-key or non-layerwise transfer")
 
+    def get_stats(self) -> AscendStoreKVConnectorStats:
+        stats = self._kv_stats
+        self._kv_stats = AscendStoreKVConnectorStats()
+        return stats
+
+    def _get_layerwise_hit_check_keys(
+        self, group_id: int, block_hash: BlockHash | str
+    ) -> list[str]:
+        cache = getattr(self, "_hit_key_cache", None)
+        if cache is None:
+            return self._make_layerwise_hit_check_keys(group_id, block_hash_to_str(block_hash))
+        cache_key = (group_id, block_hash)
+        cached = cache.get(cache_key)
+        if cached is None:
+            start = time.perf_counter()
+            cached = tuple(self._make_layerwise_hit_check_keys(group_id, block_hash_to_str(block_hash)))
+            measurement = self._lookup_measurement
+            if measurement is not None:
+                measurement.key_build_seconds += time.perf_counter() - start
+            cache[cache_key] = cached
+        # Callers may append draft keys or otherwise mutate the returned list.
+        return list(cached)
+
     def _scheduler_read_keys(self, metadata: AscendConnectorMetadata) -> list[str]:
         public_keys: set[str] = set()
         seen_hashes_by_group: dict[int, set[BlockHash | str]] = {
@@ -141,7 +189,7 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
                     if block_hash in seen_hashes_by_group[group_id]:
                         continue
                     seen_hashes_by_group[group_id].add(block_hash)
-                    public_keys.update(self._make_layerwise_hit_check_keys(group_id, block_hash_to_str(block_hash)))
+                    public_keys.update(self._get_layerwise_hit_check_keys(group_id, block_hash))
         return list(public_keys)
 
     def _prepare_scheduler_read_lease(self, metadata: AscendConnectorMetadata) -> SchedulerGvaReadLease | None:
@@ -276,13 +324,18 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput, *, writeback_starts: dict[str, int] | None = None
     ) -> AscendConnectorMetadata:
-        metadata = super().build_connector_meta(scheduler_output, writeback_starts=writeback_starts)
-        if self.use_block_key_layerwise and self.layerwise_offload and metadata.requests:
-            # All ranks need the same keys, including ranks that share a writer.
-            metadata.snapshot_batch_id = uuid4().hex
-        if self.use_scheduler_lookup:
-            metadata.scheduler_gva_read_lease = self._prepare_scheduler_read_lease(metadata)
-        return metadata
+        try:
+            metadata = super().build_connector_meta(scheduler_output, writeback_starts=writeback_starts)
+            if self.use_block_key_layerwise and self.layerwise_offload and metadata.requests:
+                # All ranks need the same keys, including ranks that share a writer.
+                metadata.snapshot_batch_id = uuid4().hex
+            if self.use_scheduler_lookup:
+                metadata.scheduler_gva_read_lease = self._prepare_scheduler_read_lease(metadata)
+            return metadata
+        finally:
+            cache = getattr(self, "_hit_key_cache", None)
+            if cache is not None:
+                cache.clear()
 
     def _use_hybrid(self, vllm_config: VllmConfig, kv_cache_groups: list[Any] | None) -> bool:
         return super()._use_hybrid(vllm_config, kv_cache_groups) or (
@@ -292,25 +345,53 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
     def _lookup_external_hit_tokens(
         self, request: Request, num_computed_tokens: int, reuse_limit: int | None = None
     ) -> StoreLookupResult | None:
-        num_prompt_tokens = len(request.prompt_token_ids)
-        prompt_token_len = self._max_pool_prefix_tokens(num_prompt_tokens, reuse_limit)
-        if self.use_block_key_layerwise:
-            if self.layerwise_offload and getattr(request, "skip_reading_external_kv", False):
-                return None
-            # Layerwise KDA needs a checkpoint before the final prompt token.
-            if self.layerwise_offload or (
-                not self.use_eagle and len(self.cacheable_group_ids) != len(self.original_block_size)
-            ):
-                prompt_token_len = min(prompt_token_len, max(num_prompt_tokens - 1, 0))
-            token_len = self._floor_to_cache_transfer_granularity(prompt_token_len)
-            if token_len < self.cache_transfer_granularity:
-                return None
-            return StoreLookupResult(self._get_block_key_layerwise_hit_tokens(request, token_len, num_computed_tokens))
+        measurement = _LookupMeasurement()
+        self._lookup_measurement = measurement
+        lookup_start = time.perf_counter()
+        result: StoreLookupResult | None = None
+        try:
+            num_prompt_tokens = len(request.prompt_token_ids)
+            prompt_token_len = self._max_pool_prefix_tokens(num_prompt_tokens, reuse_limit)
+            if self.use_block_key_layerwise:
+                if self.layerwise_offload and getattr(request, "skip_reading_external_kv", False):
+                    return None
+                # Layerwise KDA needs a checkpoint before the final prompt token.
+                if self.layerwise_offload or (
+                    not self.use_eagle and len(self.cacheable_group_ids) != len(self.original_block_size)
+                ):
+                    prompt_token_len = min(prompt_token_len, max(num_prompt_tokens - 1, 0))
+                token_len = self._floor_to_cache_transfer_granularity(prompt_token_len)
+                if token_len < self.cache_transfer_granularity:
+                    return None
+                result = StoreLookupResult(
+                    self._get_block_key_layerwise_hit_tokens(request, token_len, num_computed_tokens)
+                )
+                return result
 
-        if self.use_layerwise_transfer:
-            return StoreLookupResult(self._get_layerwise_hit_tokens(request, prompt_token_len, num_computed_tokens))
+            if self.use_layerwise_transfer:
+                result = StoreLookupResult(
+                    self._get_layerwise_hit_tokens(request, prompt_token_len, num_computed_tokens)
+                )
+                return result
 
-        raise RuntimeError(f"Unsupported layerwise data plane: {self.layerwise_data_plane!r}")
+            raise RuntimeError(f"Unsupported layerwise data plane: {self.layerwise_data_plane!r}")
+        finally:
+            total_seconds = time.perf_counter() - lookup_start
+            reduce_seconds = max(
+                0.0, total_seconds - measurement.key_build_seconds - measurement.backend_seconds
+            )
+            stats = getattr(self, "_kv_stats", None)
+            if stats is not None:
+                stats.record_layerwise_lookup(
+                    total_seconds=total_seconds,
+                    key_build_seconds=measurement.key_build_seconds,
+                    backend_seconds=measurement.backend_seconds,
+                    reduce_seconds=reduce_seconds,
+                    backend_calls=measurement.backend_calls,
+                    physical_keys=measurement.physical_keys,
+                    hit=bool(result is not None and result.hit_length),
+                )
+            self._lookup_measurement = None
 
     def _get_layerwise_hit_tokens(
         self,
@@ -362,23 +443,37 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         coordinator = self.cache_coordinator
         assert coordinator is not None
 
+        def query_groups_hits(
+            group_queries: Sequence[tuple[int, Sequence[BlockHash | str], Sequence[bool] | None]],
+        ) -> list[list[BlockHash | str]]:
+            plans: list[_GroupLookupPlan] = []
+            for group_id, group_block_hashes, lookup_mask in group_queries:
+                keys_by_block: list[list[str]] = []
+                allowed_hashes: list[BlockHash | str] = []
+                local_blocks = num_computed_tokens // self.grouped_block_size[group_id]
+                for block_idx, block_hash in enumerate(group_block_hashes):
+                    if block_idx < local_blocks:
+                        continue
+                    if lookup_mask is not None and not (block_idx < len(lookup_mask) and lookup_mask[block_idx]):
+                        continue
+                    keys_by_block.append(self._get_layerwise_hit_check_keys(group_id, block_hash))
+                    allowed_hashes.append(block_hash)
+                plans.append(_GroupLookupPlan(group_id, allowed_hashes, keys_by_block))
+
+            grouped_block_hits = self._query_layerwise_lookup_plans(plans)
+            return [
+                [block_hash for block_hash, hit in zip(plan.block_hashes, block_hits) if hit]
+                for plan, block_hits in zip(plans, grouped_block_hits, strict=True)
+            ]
+
         def query_group_hits(
             group_id: int,
             group_block_hashes: Sequence[BlockHash | str],
             lookup_mask: Sequence[bool] | None,
-        ) -> list[BlockHash]:
-            keys_by_block: list[list[str]] = []
-            allowed_hashes: list[BlockHash] = []
-            local_blocks = num_computed_tokens // self.grouped_block_size[group_id]
-            for block_idx, block_hash in enumerate(group_block_hashes):
-                if block_idx < local_blocks:
-                    continue
-                if lookup_mask is not None and not (block_idx < len(lookup_mask) and lookup_mask[block_idx]):
-                    continue
-                keys_by_block.append(self._make_layerwise_hit_check_keys(group_id, block_hash_to_str(block_hash)))
-                allowed_hashes.append(block_hash)
-            block_hits = self._query_layerwise_block_hits(keys_by_block)
-            return [block_hash for block_hash, hit in zip(allowed_hashes, block_hits) if hit]
+        ) -> list[BlockHash | str]:
+            # The coordinator uses the batched callback below. Keeping this
+            # adapter also makes the single-group contract directly testable.
+            return query_groups_hits([(group_id, group_block_hashes, lookup_mask)])[0]
 
         return coordinator.find_reachable_hit_tokens(
             request.block_hashes,
@@ -386,7 +481,19 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
             query_group_hits,
             log_context=f"hit_check: req={request.request_id}",
             hbm_hit_tokens=num_computed_tokens,
+            query_groups_hits=query_groups_hits,
         )
+
+    def _query_layerwise_lookup_plans(self, plans: Sequence[_GroupLookupPlan]) -> list[list[bool]]:
+        keys_by_block = [block_keys for plan in plans for block_keys in plan.keys_by_block]
+        block_hits = self._query_layerwise_block_hits(keys_by_block)
+        grouped_hits: list[list[bool]] = []
+        offset = 0
+        for plan in plans:
+            end = offset + len(plan.keys_by_block)
+            grouped_hits.append(block_hits[offset:end])
+            offset = end
+        return grouped_hits
 
     def _query_contiguous_group_hits(
         self,
@@ -410,7 +517,9 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         """
         num_hash_blocks = token_len // self.hash_block_size
         block_hashes_to_check = request.block_hashes[:num_hash_blocks]
-        results: list[tuple[int, int, int]] = []
+        results: list[tuple[int, int, int] | None] = [None] * len(group_block_sizes)
+        plans: list[_GroupLookupPlan] = []
+        result_indices: list[int] = []
 
         for group_id, effective_block_size in enumerate(group_block_sizes):
             group_block_hashes = get_block_hashes(block_hashes_to_check, effective_block_size, self.hash_block_size)
@@ -418,27 +527,73 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
             group_block_hashes = group_block_hashes[query_start_block:]
             if not group_block_hashes:
                 # Nothing left to probe: the skipped prefix stands as the hit.
+                results[group_id] = (query_start_block * effective_block_size, query_start_block, 0)
+                continue
+
+            keys_by_block = [self._get_layerwise_hit_check_keys(group_id, bh) for bh in group_block_hashes]
+            plans.append(
+                _GroupLookupPlan(group_id, group_block_hashes, keys_by_block, query_start_block, effective_block_size)
+            )
+            result_indices.append(group_id)
+
+        grouped_block_hits = self._query_layerwise_lookup_plans(plans)
+        for result_index, plan, block_hits in zip(result_indices, plans, grouped_block_hits, strict=True):
+            num_hit_blocks = 0
+            for hit in block_hits:
+                if not hit:
+                    break
+                num_hit_blocks += 1
+            results[result_index] = (
+                (plan.query_start_block + num_hit_blocks) * plan.block_size,
+                plan.query_start_block + num_hit_blocks,
+                len(plan.keys_by_block),
+            )
+
+        return [result for result in results if result is not None]
+
+    def _query_contiguous_group_hits_fail_fast(
+        self,
+        request: "Request",
+        token_len: int,
+        group_block_sizes: Sequence[int],
+        skip_tokens: int,
+    ) -> list[tuple[int, int, int]]:
+        """Probe the first block before paying for the remaining cold range."""
+        num_hash_blocks = token_len // self.hash_block_size
+        block_hashes_to_check = request.block_hashes[:num_hash_blocks]
+        results: list[tuple[int, int, int]] = []
+
+        for group_id, effective_block_size in enumerate(group_block_sizes):
+            group_block_hashes = get_block_hashes(block_hashes_to_check, effective_block_size, self.hash_block_size)
+            query_start_block = min(skip_tokens // effective_block_size, len(group_block_hashes))
+            group_block_hashes = group_block_hashes[query_start_block:]
+            if not group_block_hashes:
                 results.append((query_start_block * effective_block_size, query_start_block, 0))
                 continue
 
-            keys_by_block = [
-                self._make_layerwise_hit_check_keys(group_id, block_hash_to_str(bh)) for bh in group_block_hashes
-            ]
-            if not keys_by_block:
-                continue
-            block_hits = self._query_layerwise_block_hits(keys_by_block)
-            num_hit_blocks = 0
-            for hit in block_hits:
-                if hit:
-                    num_hit_blocks += 1
-                else:
+            first_keys = self._get_layerwise_hit_check_keys(group_id, group_block_hashes[0])
+            first_hit = bool(first_keys) and self._query_layerwise_block_hits([first_keys])[0]
+            if not first_hit:
+                hit_tokens = query_start_block * effective_block_size
+                results.append((hit_tokens, query_start_block, 1))
+                if hit_tokens == 0:
+                    # Other groups cannot extend a zero-length common prefix.
                     break
+                continue
 
+            remaining_hashes = group_block_hashes[1:]
+            remaining_keys = [self._get_layerwise_hit_check_keys(group_id, bh) for bh in remaining_hashes]
+            remaining_hits = self._query_layerwise_block_hits(remaining_keys)
+            num_hit_blocks = 1
+            for hit in remaining_hits:
+                if not hit:
+                    break
+                num_hit_blocks += 1
             results.append(
                 (
                     (query_start_block + num_hit_blocks) * effective_block_size,
                     query_start_block + num_hit_blocks,
-                    len(keys_by_block),
+                    len(group_block_hashes),
                 )
             )
 
@@ -453,11 +608,13 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         # Layer reuse can evict earlier layers from HBM. Otherwise, only
         # probe blocks beyond the complete local prefix to avoid rewarming it.
         skip_tokens = 0 if self.layerwise_offload else num_computed_tokens
+        query_hits = (
+            self._query_contiguous_group_hits_fail_fast
+            if getattr(self, "layerwise_lookup_fail_fast", False)
+            else self._query_contiguous_group_hits
+        )
         hits_per_group = [
-            hit_tokens
-            for hit_tokens, _, _ in self._query_contiguous_group_hits(
-                request, token_len, self.grouped_block_size, skip_tokens
-            )
+            hit_tokens for hit_tokens, _, _ in query_hits(request, token_len, self.grouped_block_size, skip_tokens)
         ]
 
         if not hits_per_group:
@@ -487,7 +644,12 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         # keeps no per-group local-prefix state: scan the first group only,
         # with nothing to skip.
         del num_computed_tokens
-        results = self._query_contiguous_group_hits(request, token_len, [self._block_size], 0)
+        query_hits = (
+            self._query_contiguous_group_hits_fail_fast
+            if getattr(self, "layerwise_lookup_fail_fast", False)
+            else self._query_contiguous_group_hits
+        )
+        results = query_hits(request, token_len, [self._block_size], 0)
         if not results:
             return 0
         hit_tokens, num_hit_blocks, num_probed_blocks = results[0]
@@ -529,22 +691,39 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         if not all_keys:
             return []
 
-        if getattr(self, "use_scheduler_lookup", False):
-            # Probe committed keys here and resolve the leased addresses once when building the step.
-            existence_statuses = self.store_scheduler.exists(all_keys)
-            if existence_statuses is None or len(existence_statuses) != len(all_keys):
-                logger.warning("MemCache existence probe failed for %d keys; treating them as misses", len(all_keys))
-                return [False] * len(keys_by_block)
-            readable = [status == 1 for status in existence_statuses]
-        else:
-            try:
-                readable = self.store_scheduler.batch_is_readable(all_keys)
-            except BatchResultShapeError as exc:
-                logger.error("Invalid readability results for %d keys, treating as misses: %s", len(all_keys), exc)
-                return [False] * len(keys_by_block)
-            if readable is None or len(readable) != len(all_keys) or any(type(state) is not bool for state in readable):
-                logger.error("Invalid layerwise readability results for %d keys, treating as misses", len(all_keys))
-                return [False] * len(keys_by_block)
+        measurement = getattr(self, "_lookup_measurement", None)
+        if measurement is not None:
+            measurement.backend_calls += 1
+            measurement.physical_keys += len(all_keys)
+        backend_start = time.perf_counter()
+        try:
+            if getattr(self, "use_scheduler_lookup", False):
+                # Probe committed keys here and resolve the leased addresses once when building the step.
+                existence_statuses = self.store_scheduler.exists(all_keys)
+                if existence_statuses is None or len(existence_statuses) != len(all_keys):
+                    logger.warning(
+                        "MemCache existence probe failed for %d keys; treating them as misses", len(all_keys)
+                    )
+                    return [False] * len(keys_by_block)
+                readable = [status == 1 for status in existence_statuses]
+            else:
+                try:
+                    readable = self.store_scheduler.batch_is_readable(all_keys)
+                except BatchResultShapeError as exc:
+                    logger.error(
+                        "Invalid readability results for %d keys, treating as misses: %s", len(all_keys), exc
+                    )
+                    return [False] * len(keys_by_block)
+                if (
+                    readable is None
+                    or len(readable) != len(all_keys)
+                    or any(type(state) is not bool for state in readable)
+                ):
+                    logger.error("Invalid layerwise readability results for %d keys, treating as misses", len(all_keys))
+                    return [False] * len(keys_by_block)
+        finally:
+            if measurement is not None:
+                measurement.backend_seconds += time.perf_counter() - backend_start
 
         block_hits = []
         offset = 0

@@ -32,6 +32,25 @@ LOAD_GET_HISTOGRAM_BUCKETS = (
     4.0,
 )
 
+LAYERWISE_LOOKUP_HISTOGRAM_BUCKETS = (
+    1e-3,
+    5e-3,
+    1e-2,
+    2.5e-2,
+    5e-2,
+    1e-1,
+    2e-1,
+    5e-1,
+    1.0,
+    2.0,
+    5.0,
+    10.0,
+    30.0,
+)
+
+LAYERWISE_LOOKUP_DURATION_STAGES = ("total", "key_build", "backend", "reduce")
+LAYERWISE_LOOKUP_COUNTERS = ("backend_calls", "physical_keys", "requests_hit", "requests_miss")
+
 
 @dataclass
 class AscendStoreKVConnectorStats(KVConnectorStats):
@@ -51,6 +70,14 @@ class AscendStoreKVConnectorStats(KVConnectorStats):
         if "delayed_release_requests" in other.data:
             self.data["delayed_release_requests"] = other.data["delayed_release_requests"]
             self.data["delayed_release_blocks"] = other.data["delayed_release_blocks"]
+        for stage in LAYERWISE_LOOKUP_DURATION_STAGES:
+            key = f"layerwise_lookup_{stage}_duration_seconds"
+            if durations := other.data.get(key):
+                self.data.setdefault(key, []).extend(durations)
+        for counter in LAYERWISE_LOOKUP_COUNTERS:
+            key = f"layerwise_lookup_{counter}"
+            if key in other.data:
+                self.data[key] = self.data.get(key, 0) + other.data[key]
         return self
 
     def reduce(self) -> dict[str, int | float]:
@@ -62,6 +89,15 @@ class AscendStoreKVConnectorStats(KVConnectorStats):
             reduced["ascend_store_load_get_count"] = len(durations)
             reduced["ascend_store_load_get_avg_ms"] = round(fmean(durations) * 1e3, 3)
             reduced["ascend_store_load_get_keys"] = self.data.get("load_get_keys", 0)
+        if durations := self.data.get("layerwise_lookup_total_duration_seconds"):
+            reduced["ascend_store_layerwise_lookup_count"] = len(durations)
+            for stage in LAYERWISE_LOOKUP_DURATION_STAGES:
+                stage_durations = self.data[f"layerwise_lookup_{stage}_duration_seconds"]
+                reduced[f"ascend_store_layerwise_lookup_{stage}_avg_ms"] = round(fmean(stage_durations) * 1e3, 3)
+            for counter in LAYERWISE_LOOKUP_COUNTERS:
+                reduced[f"ascend_store_layerwise_lookup_{counter}"] = self.data.get(
+                    f"layerwise_lookup_{counter}", 0
+                )
         return reduced
 
     def record_operation(self, operation: str, duration_seconds: float, num_keys: int) -> None:
@@ -69,6 +105,30 @@ class AscendStoreKVConnectorStats(KVConnectorStats):
             return
         self.data.setdefault("load_get_duration_seconds", []).append(duration_seconds)
         self.data["load_get_keys"] = self.data.get("load_get_keys", 0) + num_keys
+
+    def record_layerwise_lookup(
+        self,
+        total_seconds: float,
+        key_build_seconds: float,
+        backend_seconds: float,
+        reduce_seconds: float,
+        backend_calls: int,
+        physical_keys: int,
+        hit: bool,
+    ) -> None:
+        durations = (total_seconds, key_build_seconds, backend_seconds, reduce_seconds)
+        for stage, duration in zip(LAYERWISE_LOOKUP_DURATION_STAGES, durations):
+            self.data.setdefault(f"layerwise_lookup_{stage}_duration_seconds", []).append(duration)
+        self.data["layerwise_lookup_backend_calls"] = (
+            self.data.get("layerwise_lookup_backend_calls", 0) + backend_calls
+        )
+        self.data["layerwise_lookup_physical_keys"] = (
+            self.data.get("layerwise_lookup_physical_keys", 0) + physical_keys
+        )
+        self.data["layerwise_lookup_requests_hit"] = self.data.get("layerwise_lookup_requests_hit", 0) + int(hit)
+        self.data["layerwise_lookup_requests_miss"] = self.data.get("layerwise_lookup_requests_miss", 0) + int(
+            not hit
+        )
 
     def set_delayed_release(self, num_requests: int, num_blocks: int) -> None:
         self.data["delayed_release_requests"] = num_requests
@@ -123,6 +183,50 @@ class AscendStorePromMetrics(KVConnectorPromMetrics):
             ),
             per_engine_labelvalues,
         )
+        self._layerwise_lookup_durations = {
+            stage: create_metric_per_engine(
+                self._histogram_cls(
+                    name=f"vllm:ascend_store_layerwise_lookup_{stage}_duration_seconds",
+                    documentation=f"Histogram of AscendStore layerwise lookup {stage} duration.",
+                    buckets=LAYERWISE_LOOKUP_HISTOGRAM_BUCKETS,
+                    labelnames=labelnames,
+                ),
+                per_engine_labelvalues,
+            )
+            for stage in LAYERWISE_LOOKUP_DURATION_STAGES
+        }
+        self._layerwise_lookup_backend_calls = create_metric_per_engine(
+            self._counter_cls(
+                name="vllm:ascend_store_layerwise_lookup_backend_calls_total",
+                documentation="Number of backend calls made by AscendStore layerwise lookups.",
+                labelnames=labelnames,
+            ),
+            per_engine_labelvalues,
+        )
+        self._layerwise_lookup_physical_keys = create_metric_per_engine(
+            self._counter_cls(
+                name="vllm:ascend_store_layerwise_lookup_physical_keys_total",
+                documentation="Number of physical keys examined by AscendStore layerwise lookups.",
+                labelnames=labelnames,
+            ),
+            per_engine_labelvalues,
+        )
+        self._layerwise_lookup_requests_hit = create_metric_per_engine(
+            self._counter_cls(
+                name="vllm:ascend_store_layerwise_lookup_requests_hit_total",
+                documentation="Number of AscendStore layerwise lookup requests with a cache hit.",
+                labelnames=labelnames,
+            ),
+            per_engine_labelvalues,
+        )
+        self._layerwise_lookup_requests_miss = create_metric_per_engine(
+            self._counter_cls(
+                name="vllm:ascend_store_layerwise_lookup_requests_miss_total",
+                documentation="Number of AscendStore layerwise lookup requests with a cache miss.",
+                labelnames=labelnames,
+            ),
+            per_engine_labelvalues,
+        )
 
     def observe(self, transfer_stats_data: dict[str, Any], engine_idx: int = 0) -> None:
         metric = self._load_get_duration.get(engine_idx)
@@ -140,3 +244,13 @@ class AscendStorePromMetrics(KVConnectorPromMetrics):
         if metric is not None:
             if "delayed_release_blocks" in transfer_stats_data:
                 metric.set(transfer_stats_data["delayed_release_blocks"])
+        for stage, metrics in self._layerwise_lookup_durations.items():
+            metric = metrics.get(engine_idx)
+            if metric is not None:
+                for duration in transfer_stats_data.get(f"layerwise_lookup_{stage}_duration_seconds", ()):
+                    metric.observe(duration)
+        for counter in LAYERWISE_LOOKUP_COUNTERS:
+            metrics = getattr(self, f"_layerwise_lookup_{counter}")
+            metric = metrics.get(engine_idx)
+            if metric is not None:
+                metric.inc(transfer_stats_data.get(f"layerwise_lookup_{counter}", 0))

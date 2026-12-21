@@ -47,6 +47,8 @@ _REACHABLE_MASK_KWARGS_CACHE: dict[type[SingleTypeKVCacheManager], frozenset[str
 # subset of ``group_block_hashes`` present in the pool (all replicas valid).
 # A None ``lookup_mask`` means the group has no reachability limits.
 GroupHitQuery = Callable[[int, Sequence[BlockHash | str], Sequence[bool] | None], Iterable[BlockHash | str]]
+GroupHitQueryInput = tuple[int, Sequence[BlockHash | str], Sequence[bool] | None]
+BatchedGroupHitQuery = Callable[[Sequence[GroupHitQueryInput]], Sequence[Iterable[BlockHash | str]]]
 
 
 class _HBMBlockHash(bytes):
@@ -339,10 +341,11 @@ class AscendStoreCoordinator:
         self,
         block_hashes: list[BlockHash],
         token_len: int,
-        query_group_hits: GroupHitQuery,
+        query_group_hits: GroupHitQuery | None = None,
         *,
         log_context: str = "reachable_lookup",
         hbm_hit_tokens: int = 0,
+        query_groups_hits: BatchedGroupHitQuery | None = None,
     ) -> int:
         """Reachability-aware external hit lookup shared by both transfer paths.
 
@@ -356,19 +359,35 @@ class AscendStoreCoordinator:
         ``query_group_hits(group_id, group_block_hashes, lookup_mask)`` must
         return the subset of ``group_block_hashes`` present in the pool for
         that group, using whichever key layout and query backend the caller
-        owns. When ``hbm_hit_tokens`` is provided, the callback only returns
+        owns. ``query_groups_hits`` applies the same contract to the complete
+        group query list and is preferred when both callbacks are provided.
+        When ``hbm_hit_tokens`` is provided, the callback only returns
         external hits; locally computed complete blocks are marked lazily for
         the existing managers, including each group's terminal-hash selection.
         """
+        if query_group_hits is None and query_groups_hits is None:
+            raise ValueError("A group hit query callback must be provided")
+
         aligned_len = cdiv(token_len, self.lcm_block_size) * self.lcm_block_size
         lookup_masks = self.lookup_mask(aligned_len)
         exists: set[tuple[int, bytes]] = set()
         block_hashes_to_check = block_hashes[: token_len // self.hash_block_size]
 
+        queries: list[GroupHitQueryInput] = []
         for group_id in self.cacheable_group_ids:
             group_block_size = self.group_effective_block_sizes[group_id]
             group_block_hashes = get_block_hashes(block_hashes_to_check, group_block_size, self.hash_block_size)
-            hits = query_group_hits(group_id, group_block_hashes, lookup_masks[group_id])
+            queries.append((group_id, group_block_hashes, lookup_masks[group_id]))
+
+        if query_groups_hits is not None:
+            grouped_hits = query_groups_hits(queries)
+            if len(grouped_hits) != len(queries):
+                raise ValueError("Batched group hit query returned an unexpected number of groups")
+        else:
+            assert query_group_hits is not None
+            grouped_hits = [query_group_hits(*query) for query in queries]
+
+        for (group_id, _, _), hits in zip(queries, grouped_hits, strict=True):
             exists.update((group_id, block_hash_to_bytes(hit)) for hit in hits)
 
         if not exists and hbm_hit_tokens <= 0:

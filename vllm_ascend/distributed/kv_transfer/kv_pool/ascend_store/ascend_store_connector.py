@@ -697,9 +697,13 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         return self.connector_worker.build_connector_worker_meta()
 
     def get_kv_connector_stats(self) -> KVConnectorStats | None:
-        if self.connector_worker is None:
-            return None
-        return self.connector_worker.get_stats()
+        if self.connector_worker is not None:
+            return self.connector_worker.get_stats()
+        if self.role == KVConnectorRole.SCHEDULER and self.connector_scheduler is not None:
+            get_stats = getattr(self.connector_scheduler, "get_stats", None)
+            if callable(get_stats):
+                return get_stats()
+        return None
 
     @classmethod
     def build_kv_connector_stats(cls, data: dict[str, Any] | None = None) -> KVConnectorStats:

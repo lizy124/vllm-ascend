@@ -558,8 +558,8 @@ class TestAscendStoreConnector(unittest.TestCase):
             kv_cache_config=MagicMock(),
         )
         mock_scheduler_cls.assert_called_once()
+        mock_scheduler_cls.return_value.get_stats = None
         self.assertIsNone(connector.get_kv_connector_stats())
-        mock_scheduler_cls.return_value.get_stats.assert_not_called()
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector.LookupKeyServer")
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector.KVPoolWorker")
